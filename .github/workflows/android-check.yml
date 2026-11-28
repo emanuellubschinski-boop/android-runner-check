@@ -1,0 +1,82 @@
+name: Android runner check
+'on': workflow_dispatch
+permissions: {}
+jobs:
+  check:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check emulator and capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/android-check.XXXXXX")
+          export ANDROID_AVD_HOME="$work/avd"
+          mkdir "$ANDROID_AVD_HOME"
+          pid=''
+          cleanup() {
+            if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          trap 'echo "failure_stage=$stage"' ERR
+          stage=kvm
+          [[ $(uname -m) == x86_64 && -c /dev/kvm ]]
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          stage=sdk
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          image='system-images;android-34;google_apis;x86_64'
+          timeout 240 sdkmanager --install emulator platform-tools "$image" </dev/null >"$work/sdk.log" 2>&1
+          emulator -accel-check >"$work/accel.log" 2>&1
+          grep -qi 'KVM.*usable' "$work/accel.log"
+          echo 'kvm_usable=1'
+          printf 'no\n' | avdmanager create avd --name probe --package "$image" >"$work/avd.log" 2>&1
+          stage=boot
+          start=$SECONDS
+          emulator -avd probe -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$work/emulator.log" 2>&1 &
+          pid=$!
+          export ANDROID_SERIAL=emulator-5554
+          timeout 90 adb wait-for-device >"$work/adb.log" 2>&1
+          until [[ $(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
+            kill -0 "$pid"
+            test "$((SECONDS-start))" -lt 220
+            sleep 2
+          done
+          [[ $(adb shell getprop ro.product.cpu.abi | tr -d '\r') == x86_64 ]]
+          echo "boot_seconds=$((SECONDS-start))"
+          stage=location
+          adb shell cmd location set-location-enabled true >/dev/null
+          adb shell appops set com.android.shell android:mock_location allow >/dev/null
+          adb shell cmd location providers add-test-provider probe >/dev/null
+          adb shell cmd location providers set-test-provider-enabled probe true >/dev/null
+          adb shell cmd location providers set-test-provider-location probe --location 1.234567,2.345678 --accuracy 3 >/dev/null
+          for attempt in {1..10}; do
+            adb shell dumpsys location >"$work/location.txt"
+            if grep -Eq 'Location\[probe +1\.234567, *2\.345678' "$work/location.txt"; then break; fi
+            sleep 1
+          done
+          grep -Eq 'Location\[probe +1\.234567, *2\.345678' "$work/location.txt"
+          echo 'synthetic_fix_observed=1'
+          stage=frames
+          adb shell input keyevent KEYCODE_WAKEUP >/dev/null
+          adb shell wm dismiss-keyguard >/dev/null
+          adb shell am start -W -a android.settings.SETTINGS >/dev/null
+          for n in 1 2; do
+            sleep 1
+            adb exec-out screencap -p >"$work/frame.png"
+            codec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$work/frame.png")
+            [[ "$codec" == png ]]
+            ffmpeg -v error -xerror -i "$work/frame.png" -frames:v 1 -vf scale=64:64 -f rawvideo -pix_fmt gray -y "$work/pixels"
+            python3 - "$work/pixels" <<'PY'
+          import pathlib, sys
+          pixels = pathlib.Path(sys.argv[1]).read_bytes()
+          if len(pixels) != 4096 or max(pixels) - min(pixels) < 10:
+              raise SystemExit(1)
+          PY
+          done
+          echo 'decoded_nonuniform_frames=2'
